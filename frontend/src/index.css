@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-gray-50 text-gray-900 font-sans;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply px-4 py-2 rounded-lg font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2;
+  }
+  .btn-primary {
+    @apply btn bg-blue-600 text-white hover:bg-blue-700 focus:ring-blue-500;
+  }
+  .btn-secondary {
+    @apply btn bg-gray-200 text-gray-700 hover:bg-gray-300 focus:ring-gray-400;
+  }
+  .btn-danger {
+    @apply btn bg-red-600 text-white hover:bg-red-700 focus:ring-red-500;
+  }
+  .btn-success {
+    @apply btn bg-green-600 text-white hover:bg-green-700 focus:ring-green-500;
+  }
+  .card {
+    @apply bg-white rounded-xl shadow-sm border border-gray-100 p-6;
+  }
+  .badge-bronze { @apply px-2 py-0.5 text-xs font-semibold rounded-full bg-amber-100 text-amber-800; }
+  .badge-silver { @apply px-2 py-0.5 text-xs font-semibold rounded-full bg-gray-200 text-gray-700; }
+  .badge-gold { @apply px-2 py-0.5 text-xs font-semibold rounded-full bg-yellow-200 text-yellow-800; }
+  .badge-platinum { @apply px-2 py-0.5 text-xs font-semibold rounded-full bg-purple-100 text-purple-800; }
+  .urgency-low { @apply px-2 py-0.5 text-xs rounded-full bg-green-100 text-green-700; }
+  .urgency-medium { @apply px-2 py-0.5 text-xs rounded-full bg-yellow-100 text-yellow-700; }
+  .urgency-high { @apply px-2 py-0.5 text-xs rounded-full bg-orange-100 text-orange-700; }
+  .urgency-critical { @apply px-2 py-0.5 text-xs rounded-full bg-red-100 text-red-700 font-bold; }
+}

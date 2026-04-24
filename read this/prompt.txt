@@ -1,0 +1,901 @@
+
+Build a full-stack web application called "VolDoner" — a volunteer-NGO-donor matching platform. Build a production-grade, modular codebase. React 18 + TypeScript frontend. Python 3.11 + FastAPI backend. Neo4j is the primary data and aggregation layer for all domain entities. PostgreSQL handles only transactional data (auth, payments, audit). Below is the complete specification.
+
+═══════════════════════════════════════════
+1. ARCHITECTURE OVERVIEW
+═══════════════════════════════════════════
+
+TWO-DATABASE DESIGN — this is deliberate and non-negotiable:
+
+  Neo4j (Primary Domain Layer):
+    → All domain entities live here as nodes: Volunteer, Problem,
+      NGO, Skill, Location, Donor, College, FieldWorker
+    → All relationships live here as edges (see ontology, Section 5)
+    → All matching, aggregation, and graph queries run via Cypher
+    → Ollama writes extracted triplets directly into this graph
+    → This is the single source of truth for "who, what, where"
+
+  PostgreSQL (Transactional Layer only):
+    → users table (auth credentials, role, email, password_hash)
+    → donations table (payment records, amounts, status)
+    → escrow_accounts, disbursements (fund tracking)
+    → audit_logs (admin action log)
+    → notifications (read/unread state per user)
+    → sessions / JWT refresh tokens
+    → Nothing else. Do NOT duplicate domain entities in Postgres.
+
+  The rule: if the question is "find me X related to Y" → Neo4j + Cypher.
+  If the question is "record that money moved" → PostgreSQL.
+
+═══════════════════════════════════════════
+2. TECH STACK
+═══════════════════════════════════════════
+
+Frontend:      React 18 + TypeScript + TailwindCSS + React Query + React Router v6
+Backend:       Python 3.11 + FastAPI + SQLAlchemy async (Postgres only) + Alembic
+Neo4j client:  neo4j-driver (Python async) — all domain queries go here
+LLM:           Ollama local — Python `ollama` library
+               Default model: llama3.2 (fallback: mistral)
+               Used for: ontology triplet extraction, deduplication, problem tagging
+Matching:      Cypher graph traversal (Phase 1); PyKEEN embeddings (Phase 4 upgrade)
+File Storage:  MinIO (S3-compatible, Docker)
+Auth:          JWT (python-jose) + role-based middleware (9 roles — see Section 3)
+Notifications: WebSocket (FastAPI native) + SMTP email
+Task Queue:    Celery + Redis
+Containerised: Docker Compose — `docker compose up` starts everything
+
+Docker Compose services:
+  postgres      port 5432
+  neo4j         ports 7474 (browser), 7687 (bolt) — ACTIVE from day one
+  redis         port 6379
+  minio         port 9000
+  ollama        port 11434 — pull llama3.2 on first run via entrypoint script
+  celery-worker
+  celery-beat
+  backend       port 8000 (FastAPI)
+  frontend      port 3000 (React dev server)
+
+Neo4j constraints (run on startup):
+  CREATE CONSTRAINT IF NOT EXISTS FOR (v:Volunteer) REQUIRE v.id IS UNIQUE;
+  CREATE CONSTRAINT IF NOT EXISTS FOR (p:Problem)   REQUIRE p.id IS UNIQUE;
+  CREATE CONSTRAINT IF NOT EXISTS FOR (n:NGO)       REQUIRE n.id IS UNIQUE;
+  CREATE CONSTRAINT IF NOT EXISTS FOR (s:Skill)     REQUIRE s.name IS UNIQUE;
+  CREATE CONSTRAINT IF NOT EXISTS FOR (l:Location)  REQUIRE l.id IS UNIQUE;
+  CREATE INDEX IF NOT EXISTS FOR (p:Problem) ON (p.status);
+  CREATE INDEX IF NOT EXISTS FOR (v:Volunteer) ON (v.reliability_score);
+
+═══════════════════════════════════════════
+3. THE 9 ACTOR TYPES & THEIR ROUTES
+═══════════════════════════════════════════
+
+──────────────────────────────────────────
+3.1 INDEPENDENT VOLUNTEER (new, standalone route)
+──────────────────────────────────────────
+This is a person who wants to help but is NOT affiliated with any NGO.
+They find the platform on their own, sign up, and get matched to
+open problems. This is a first-class citizen in the system.
+
+Onboarding flow:
+  1. Register with name, email, phone, location, availability
+  2. Select skills from a searchable list (verified skills flag as unverified
+     until proof is uploaded; unverified skills still used in matching
+     but with a 0.7 weight penalty)
+  3. Set radius (how far willing to travel, in km)
+  4. Set availability window (days of week + time slots)
+  5. Optionally upload skill proof documents (triggers verification)
+  6. Account active immediately — no approval gate
+
+Independent Volunteer Dashboard:
+  - Browse Problems: searchable, filterable map + list of open problems nearby
+  - Matched Tasks: algorithm-suggested problems based on skills + location
+    (same matching engine as NGO-affiliated volunteers)
+  - Apply to Problem: can self-apply to any open problem (not just matched ones)
+    → NGO or Super Admin approves the application
+  - Active Tasks: accepted/approved tasks currently in progress
+  - Leave Task: can leave an active task (with reason, affects reliability score)
+  - Availability toggle: pause / resume receiving matches
+  - Profile: skills, badges, hours, reliability score, impact history
+  - Leaderboard: ranked alongside all volunteers (no separate category)
+  - Chat: with the NGO that owns the problem once assigned
+  - Downloadable performance report (PDF)
+  - Matki ranking (same system as affiliated volunteers)
+
+Key difference from NGO-affiliated volunteer:
+  - Not under any NGO's user hierarchy
+  - Can apply to ANY NGO's open problems
+  - Verification is self-initiated (upload proof → admin/NGO verifies)
+  - No "team" or "club" view — purely individual
+
+Neo4j node label: :Volunteer with property affiliated_ngo: null
+Relationship: no (v)-[:MEMBER_OF]->(n:NGO) edge for this type
+
+──────────────────────────────────────────
+3.2 NGO-AFFILIATED VOLUNTEER
+──────────────────────────────────────────
+Same as Independent Volunteer but:
+  - Invited or onboarded by an NGO core member
+  - Has (v)-[:MEMBER_OF]->(n:NGO) edge in the graph
+  - Gets priority matching on that NGO's problems
+  - Visible in NGO's "See Volunteers" panel
+
+──────────────────────────────────────────
+3.3 NGO
+──────────────────────────────────────────
+Registration: name, registration number, area of operation, contact, proof docs
+Awaits Super Admin approval before activation.
+
+NGO Dashboard:
+  - Live stats: active problems, volunteers deployed, funds available
+  - Problem management: create, edit, close problems
+  - Ongoing tasks: per-task details, steps, fund burn rate, attendance
+  - Volunteer panel: all affiliated + currently assigned independent volunteers,
+    with reliability scores, hours, and performance
+  - Volunteer applications: approve/reject independent volunteers who self-applied
+  - Fund allocation: escrow breakdown per problem
+  - Volunteer ranking (Matki-type)
+  - NGO ranking vs other NGOs (Matki-type)
+  - NGO members list (internal team)
+  - Autopay: configure recurring donation pulls
+  - Task timetable: calendar of tasks + volunteer assignments
+  - Event RSVP: "will volunteers come?" confirmation per event-type task
+  - Chat: with field workers, affiliated volunteers, and assigned independents
+  - Monthly performance report (PDF, downloadable + emailed to CA)
+
+──────────────────────────────────────────
+3.4 FIELD WORKER
+──────────────────────────────────────────
+Managed under an NGO. Submits problem reports from the field.
+Form: KoboToolbox-style (see Section 6). Marks attendance. Marks "problem stopped."
+
+──────────────────────────────────────────
+3.5 SUPER ADMIN
+──────────────────────────────────────────
+Platform-wide oversight:
+  - Approve / Reject NGOs
+  - Verify volunteer skills (when NGO is absent)
+  - Flag / Suspend any actor
+  - Global stats: NGOs, volunteers (affiliated + independent), donations, problems
+  - Leaderboards
+  - Fund overview + disbursement approval queue
+  - Escalated notifications (24h no-volunteer problems)
+  - Trend analysis: problem rise/dip by category, resource gap, interactive map
+  - NGO performance dashboard
+  - Audit log viewer
+
+──────────────────────────────────────────
+3.6 DONOR
+──────────────────────────────────────────
+  - Donate to a specific Problem (escrow-locked) or to an NGO
+  - "Just Make a Donation" quick button
+  - Autopay (recurring)
+  - Donation history with status and impact
+  - "Donate Again" one-click
+  - Returned money (refund if problem cancelled)
+  - Notification when funds utilised or problem resolved
+
+──────────────────────────────────────────
+3.7 COMMUNITY MEMBER
+──────────────────────────────────────────
+  - Report a problem (photo + description + location)
+  - Problems Near Me (map + upvote)
+  - Problem category breakdown chart
+  - Reported history and tracking history
+
+──────────────────────────────────────────
+3.8 COLLEGE / CLUB
+──────────────────────────────────────────
+  - Register as entity, add member students
+  - "Open to Work" toggle
+  - Receive task assignment requests
+  - Tasks Nearby, Task Details, Member Details
+  - Event RSVP, Task Timetable calendar
+
+──────────────────────────────────────────
+3.9 NGO CORE MEMBER
+──────────────────────────────────────────
+  - Sub-role under NGO (elevated over Field Worker)
+  - View all NGO volunteers + performance
+  - Create/manage tasks
+  - Manual task assignment (override algorithm)
+  - Verify volunteer skills
+  - NGO-level chat, reports, leaderboard
+
+═══════════════════════════════════════════
+4. KNOWLEDGE GRAPH ONTOLOGY (Neo4j)
+═══════════════════════════════════════════
+
+This ontology is the schema of the Neo4j graph. Define it as constraints
+and documented node/edge specs. Everything flows through this.
+
+NODE TYPES AND THEIR PROPERTIES:
+
+  :Volunteer
+    id, name, email, phone, lat, lng, radius_km,
+    reliability_score (float 0-1, default 0.5),
+    active_assignments (int, max 2),
+    availability_json (days + time slots),
+    affiliated_ngo (string|null),  ← null = independent
+    hours_total, tasks_completed,
+    verified (bool), created_at
+
+  :Problem
+    id, title, description, category, urgency,
+    status (submitted|processing|verified|scored|matched|
+            active|proof_uploaded|resolved|archived|
+            flagged|escalated|cancelled),
+    lat, lng, priority_score (float),
+    skills_needed (list of skill names),
+    slots_open (int), estimated_volunteers (int),
+    estimated_days (int), proof_required (string),
+    upvote_count (int), created_at, resolved_at
+
+  :NGO
+    id, name, registration_no, region,
+    lat, lng, status, rating (float 0-5),
+    fund_balance, created_at
+
+  :Skill
+    id, name, category, synonyms (list)
+
+  :Location
+    id, name, lat, lng, region, district, state
+
+  :Donor
+    id, name, email, total_donated
+
+  :College
+    id, name, open_to_work, lat, lng
+
+  :FieldWorker
+    id, name, email, ngo_id
+
+RELATIONSHIP TYPES:
+
+  (Volunteer)-[:HAS_SKILL {verified: bool, proof_url: str}]->(Skill)
+  (Volunteer)-[:LOCATED_IN]->(Location)
+  (Volunteer)-[:ASSIGNED_TO {score: float, reason: str, status: str,
+                              assigned_at: datetime, accepted_at: datetime}]->(Problem)
+  (Volunteer)-[:COMPLETED {completed_at: datetime, rating: float}]->(Problem)
+  (Volunteer)-[:MEMBER_OF]->(NGO)           ← absent for independent volunteers
+  (Problem)-[:REQUIRES_SKILL]->(Skill)
+  (Problem)-[:LOCATED_IN]->(Location)
+  (Problem)-[:OWNED_BY]->(NGO)
+  (Problem)-[:SIMILAR_TO {score: float}]->(Problem)  ← set by dedup pipeline
+  (NGO)-[:OPERATES_IN]->(Location)
+  (Donor)-[:FUNDS {amount: float, status: str, created_at: datetime}]->(Problem)
+  (Donor)-[:FUNDS {amount: float, status: str, created_at: datetime}]->(NGO)
+  (College)-[:LOCATED_IN]->(Location)
+  (College)-[:ASSIGNED_TO]->(Problem)
+
+ONTOLOGY INVARIANTS (enforce in application layer):
+  - A Volunteer's active_assignments count must equal the number of
+    [:ASSIGNED_TO] edges with status='active'
+  - A Problem's slots_open must be updated when assignments are accepted
+  - reliability_score is recomputed on every attendance event, never manually set
+
+═══════════════════════════════════════════
+5. MATCHING ENGINE (Cypher-based, KG-native)
+═══════════════════════════════════════════
+
+The matching engine queries Neo4j directly. No separate scoring
+database. This is what makes the system a Knowledge Graph platform,
+not a database with a graph bolted on.
+
+──────────────────────────────────────────
+5.1 INTERFACE (same for Phase 1 and Phase 4 upgrade)
+──────────────────────────────────────────
+
+class MatchingEngine:
+    async def run(problem_ids: list[str]) -> list[MatchResult]
+
+@dataclass
+class MatchResult:
+    volunteer_id: str
+    problem_id: str
+    score: float
+    match_reason: str
+    skill_overlap: int
+    distance_km: float
+
+Phase 1 = CypherMatchingEngine (implemented now)
+Phase 4 = EmbeddingMatchingEngine (PyKEEN, stub only)
+Swap via env var: MATCHING_ENGINE=cypher|embedding
+
+──────────────────────────────────────────
+5.2 CYPHER MATCHING QUERY (Phase 1)
+──────────────────────────────────────────
+
+For each open problem, run this Cypher query to find eligible volunteers:
+
+  MATCH (p:Problem {id: $problem_id})
+  MATCH (p)-[:REQUIRES_SKILL]->(s:Skill)
+  MATCH (v:Volunteer)-[hs:HAS_SKILL]->(s)
+  MATCH (v)-[:LOCATED_IN]->(vl:Location)
+  MATCH (p)-[:LOCATED_IN]->(pl:Location)
+  WHERE v.active_assignments < 2
+    AND v.reliability_score > 0.0
+    AND point.distance(
+          point({latitude: vl.lat, longitude: vl.lng}),
+          point({latitude: pl.lat, longitude: pl.lng})
+        ) / 1000.0 <= v.radius_km
+  WITH v, p,
+       count(s) AS skill_overlap,
+       point.distance(
+         point({latitude: vl.lat, longitude: vl.lng}),
+         point({latitude: pl.lat, longitude: pl.lng})
+       ) / 1000.0 AS dist_km,
+       p.priority_score AS prio
+  WITH v, p, skill_overlap, dist_km, prio,
+       toFloat(skill_overlap) / size([(p)-[:REQUIRES_SKILL]->() | 1]) AS overlap_ratio,
+       CASE WHEN v.radius_km > 0
+            THEN 1.0 - (dist_km / v.radius_km)
+            ELSE 0.0 END AS proximity
+  WITH v, p, skill_overlap, dist_km,
+       (0.40 * overlap_ratio
+      + 0.25 * proximity
+      + 0.20 * v.reliability_score
+      + 0.15 * (prio / 10.0)) AS score
+  WHERE score > 0.1
+  RETURN v.id AS volunteer_id,
+         p.id AS problem_id,
+         score,
+         skill_overlap,
+         dist_km,
+         v.reliability_score
+  ORDER BY score DESC
+  LIMIT 20
+
+Note for unverified skills (independent volunteers):
+  Apply 0.7 multiplier on the overlap_ratio term:
+    CASE WHEN hs.verified THEN overlap_ratio ELSE overlap_ratio * 0.7 END
+
+──────────────────────────────────────────
+5.3 ASSIGNMENT CREATION
+──────────────────────────────────────────
+
+After scoring, create assignments:
+  1. Take top N results (N = problem.slots_open)
+  2. Write [:ASSIGNED_TO] relationship in Neo4j with score + reason
+  3. Update v.active_assignments += 1 in Neo4j
+  4. Push WebSocket notification to each volunteer
+  5. Log match run in PostgreSQL audit_logs
+
+match_reason string:
+  "Matched: {skill_overlap} of {skills_needed} skills,
+   {dist_km:.1f}km away, reliability {reliability:.2f},
+   {verified_label}"
+  where verified_label = "skills verified" or "skills pending verification"
+
+──────────────────────────────────────────
+5.4 SELF-APPLY FLOW (independent volunteers)
+──────────────────────────────────────────
+
+Independent volunteers can apply to any open problem:
+  POST /problems/{id}/apply
+  → Creates a PENDING [:ASSIGNED_TO] edge in Neo4j
+  → NGO receives notification to approve/reject
+  → On approve: status → 'accepted', active_assignments += 1
+  → On reject: edge deleted, volunteer notified with reason
+
+──────────────────────────────────────────
+5.5 FEEDBACK LOOP
+──────────────────────────────────────────
+
+On attendance marked present:
+  MATCH (v:Volunteer {id: $vid})
+  SET v.reliability_score = min(1.0, v.reliability_score + 0.05)
+
+On no-show:
+  SET v.reliability_score = max(0.0, v.reliability_score - 0.10)
+
+On problem resolved:
+  - Problem node: SET p.status = 'resolved', p.resolved_at = datetime()
+  - [:ASSIGNED_TO] edge updated to COMPLETED relationship
+  - v.active_assignments -= 1, v.tasks_completed += 1
+  - Badge + XP computed and written to Neo4j
+
+──────────────────────────────────────────
+5.6 ESCALATION (Celery beat, every hour)
+──────────────────────────────────────────
+
+Cypher to find un-staffed problems over 24h:
+  MATCH (p:Problem)
+  WHERE p.status = 'verified'
+    AND p.created_at < datetime() - duration({hours: 24})
+    AND NOT (p)<-[:ASSIGNED_TO {status: 'active'}]-()
+  SET p.priority_score = p.priority_score + 2,
+      p.status = 'escalated'
+  RETURN p.id
+
+→ Notify Super Admin via WebSocket + email
+→ Re-run matching with radius * 1.3, drop 1 skill requirement
+
+──────────────────────────────────────────
+5.7 PHASE 4 STUB (do not implement, leave placeholder)
+──────────────────────────────────────────
+
+class EmbeddingMatchingEngine(MatchingEngine):
+    """
+    TODO Phase 4:
+    Train PyKEEN TransE model on Neo4j graph.
+    Pull volunteer + problem embeddings (128-dim).
+    Replace Cypher overlap score with cosine similarity.
+    Use scipy.optimize.linear_sum_assignment for global assignment.
+    Retrain monthly via Celery beat.
+    Activate with MATCHING_ENGINE=embedding
+    """
+    async def run(self, problem_ids):
+        raise NotImplementedError("Set MATCHING_ENGINE=embedding")
+
+═══════════════════════════════════════════
+6. DATA INGESTION PIPELINE (Ollama + Neo4j)
+═══════════════════════════════════════════
+
+Problems enter via 4 channels:
+  a) Structured form (KoboToolbox-style, built in-app)
+  b) CSV bulk upload (NGO batch import)
+  c) Paper / manual entry (entered by core member)
+  d) External webhook (JSON from partner systems)
+
+After any ingestion, trigger Celery task: tasks.process_problem(problem_id)
+
+PIPELINE STAGES:
+
+  Stage 1 — WRITE RAW NODE
+    Create :Problem node in Neo4j with status='submitted'
+    Properties: all form fields as listed in ontology (Section 4)
+
+  Stage 2 — OLLAMA TRIPLET EXTRACTION
+    Send problem description to Ollama (llama3.2):
+
+    System prompt:
+      "You are a semantic parser for social problems. Extract
+       structured triplets from the problem description.
+       Return ONLY valid JSON. Format:
+       {
+         'skills_needed': ['skill1', 'skill2'],
+         'category': 'one of: Health|Education|Environment|
+                      Infrastructure|Food|Safety|Other',
+         'urgency': 'low|medium|high|critical',
+         'affects': 'brief description of affected population',
+         'triplets': [
+           {'subject': '...', 'relation': '...', 'object': '...'}
+         ]
+       }"
+
+    Parse JSON response.
+    Match skills_needed against existing :Skill nodes (fuzzy match
+    on name + synonyms). Create new :Skill nodes if genuinely new.
+    Write [:REQUIRES_SKILL] edges from Problem to matched Skills.
+    Write triplets as metadata on the Problem node.
+    Update p.category, p.urgency from LLM output.
+    Set p.status = 'processing'
+
+  Stage 3 — DEDUPLICATION
+    Cypher: find problems with same category + nearby location:
+      MATCH (p2:Problem)
+      WHERE p2.id <> $problem_id
+        AND p2.category = $category
+        AND p2.status NOT IN ['archived', 'cancelled']
+        AND point.distance(...) < 2000
+    For each candidate: compute TF-IDF cosine similarity (Python, sklearn)
+    If similarity > 0.85: create [:SIMILAR_TO {score}] edge
+    Flag problem for review if any similarity > 0.90
+
+  Stage 4 — PRIORITY SCORING
+    urgency_weight = {critical:4, high:3, medium:2, low:1}[urgency]
+    priority_score = (urgency_weight * 3)
+                   + (upvote_count * 0.5)
+                   + (days_since_created * 0.2)
+    SET p.priority_score = priority_score, p.status = 'verified'
+
+  Stage 5 — MATCHING TRIGGER
+    Celery task: tasks.run_matching(problem_id=$problem_id)
+    → Runs CypherMatchingEngine.run([problem_id])
+    → Creates assignment proposals
+
+═══════════════════════════════════════════
+7. FUND / ESCROW SYSTEM (PostgreSQL)
+═══════════════════════════════════════════
+
+The fund system lives in PostgreSQL (transactional).
+Neo4j stores the [:FUNDS] relationship for graph queries only.
+
+Flow:
+  Donor → selects Problem or NGO → amount →
+  [PaymentGateway interface — mock by default] →
+  PostgreSQL: donations row inserted, status='held' →
+  PostgreSQL: escrow_accounts.balance += amount →
+  Neo4j: [:FUNDS {amount, status}] edge written →
+  NGO requests disbursement → uploads proof to MinIO →
+  Super Admin approves → disbursements row inserted →
+  escrow_accounts.balance -= amount →
+  Donor notified via WebSocket + email
+
+Tables (PostgreSQL):
+  donations(id, donor_id, problem_id, ngo_id, amount, status,
+            payment_ref, recurring, frequency, created_at)
+  escrow_accounts(id, problem_id, total_deposited,
+                  total_disbursed, balance)
+  disbursements(id, escrow_id, amount, proof_url,
+                requested_by, approved_by, status, created_at)
+
+PaymentGateway interface (pluggable):
+  class PaymentGateway:
+      def charge(amount, donor_id, metadata) -> receipt
+  MockGateway: always succeeds (default)
+  RazorpayGateway: plug in later, no other code changes
+
+Autopay: Celery beat job, fires on configured interval.
+Returned money: if problem cancelled, trigger refund flow,
+  donations.status = 'refunded', donor notified.
+
+═══════════════════════════════════════════
+8. VERIFICATION SYSTEM
+═══════════════════════════════════════════
+
+NGO Verification:
+  Upload: registration certificate, address proof, bank details → MinIO
+  Super Admin: Approve / Reject (reason stored in Neo4j NGO node)
+  Neo4j: SET n.status = 'approved' | 'rejected'
+
+Volunteer Skill Verification (both affiliated and independent):
+  Upload proof per skill → MinIO URL stored on [:HAS_SKILL] edge
+  Verified by: NGO core member (affiliated) OR Super Admin (independent)
+  Neo4j: SET hs.verified = true
+  Unverified skills used in matching with 0.7x weight penalty
+
+Problem Authenticity:
+  Community-submitted → p.status = 'unverified' until field worker confirms
+  Field-worker-submitted → photo proof required at minimum
+  LLM flags duplicates in Stage 3
+
+═══════════════════════════════════════════
+9. MATKI-TYPE RANKING SYSTEM
+═══════════════════════════════════════════
+
+Weekly leaderboard, stored as snapshots in PostgreSQL.
+Scores computed from Neo4j graph data.
+
+VOLUNTEER SCORE:
+  Tasks completed this week:        +10 pts each
+  Hours logged:                     +1 pt per hour
+  No-show:                          -15 pts
+  High/critical urgency task:       +5 pts bonus
+  Active streak (weeks): 1=1.0x, 2=1.1x, 3=1.2x, 4+=1.5x multiplier
+  NGO peer rating (0-5):            averaged, on profile
+
+Applies equally to independent and affiliated volunteers.
+Independent volunteers compete on the same leaderboard — no
+separate category. This is intentional.
+
+NGO SCORE:
+  Problems closed:                  +10 pts each
+  Fund utilisation > 80%:          +5 pts
+  Volunteer retention rate:         +5 pts
+  Community upvotes on problems:   +1 pt each
+
+Badges: Bronze (top 50%), Silver (top 25%), Gold (top 10%), Platinum (top 3%)
+Leaderboard is public — visible to all users.
+
+Celery beat job: compute_weekly_leaderboard() runs every Monday 00:00.
+Writes to: leaderboard_snapshots(week_start, entity_type, entity_id, score, rank)
+
+═══════════════════════════════════════════
+10. NOTIFICATION SYSTEM
+═══════════════════════════════════════════
+
+WebSocket (FastAPI, /ws/notifications/{user_id}):
+  Events: new_match, urgent_task, escalation, attendance_marked,
+          donation_received, problem_resolved, verification_update,
+          application_approved, application_rejected
+
+Email (SMTP):
+  Weekly digest → all volunteers (affiliated + independent)
+  Monthly PDF report → NGOs
+  Donation receipt → donors
+  Verification updates → NGOs, volunteers
+
+All notifications stored in PostgreSQL notifications table.
+
+═══════════════════════════════════════════
+11. PROBLEM LIFECYCLE (state machine)
+═══════════════════════════════════════════
+
+submitted → processing → verified → scored →
+matched → volunteer_accepted → active →
+proof_uploaded → resolved → archived
+
+Side transitions:
+  → flagged (by admin, any state)
+  → escalated (24h no volunteer, from verified/matched)
+  → cancelled (NGO cancels) → triggers refund
+
+Enforce as a Python enum + transition validator.
+Invalid transitions: HTTP 400 with explanation.
+
+═══════════════════════════════════════════
+12. POSTGRESQL SCHEMA
+═══════════════════════════════════════════
+
+Only transactional tables. No domain entity duplication.
+Define as async SQLAlchemy ORM models + Alembic migrations.
+
+  users(id UUID PK, role ENUM, email, password_hash,
+        neo4j_node_id VARCHAR,   ← link to Neo4j node
+        is_active BOOL, created_at)
+
+  donations(id, donor_id→users, problem_id VARCHAR,
+            ngo_id VARCHAR, amount NUMERIC,
+            status ENUM, payment_ref, recurring BOOL,
+            frequency ENUM, created_at)
+
+  escrow_accounts(id, problem_id VARCHAR UNIQUE,
+                  total_deposited, total_disbursed, balance)
+
+  disbursements(id, escrow_id→escrow_accounts, amount,
+                proof_url, requested_by→users,
+                approved_by→users, status ENUM, created_at)
+
+  notifications(id, user_id→users, type VARCHAR,
+                payload_json JSONB, read BOOL, created_at)
+
+  leaderboard_snapshots(id, week_start DATE, entity_type,
+                         entity_id VARCHAR, score, rank)
+
+  audit_logs(id, admin_id→users, action, entity_type,
+             entity_id VARCHAR, diff_json JSONB, created_at)
+
+  sessions(id, user_id→users, refresh_token, expires_at)
+
+All tables: soft delete via deleted_at TIMESTAMP.
+
+═══════════════════════════════════════════
+13. API DESIGN (FastAPI)
+═══════════════════════════════════════════
+
+Auth:
+  POST   /auth/register          (role selector in body)
+  POST   /auth/login
+  POST   /auth/refresh
+  GET    /auth/me
+
+Independent Volunteer (standalone routes):
+  POST   /volunteers/register    (no NGO required)
+  GET    /volunteers/browse-problems  (public problem feed)
+  POST   /problems/{id}/apply    (self-apply)
+  GET    /volunteers/{id}/applications  (my pending applications)
+
+All Volunteers:
+  GET/PATCH      /volunteers/{id}
+  GET            /volunteers/{id}/matches
+  POST           /volunteers/{id}/skills
+  POST           /assignments/{id}/accept
+  POST           /assignments/{id}/reject
+  POST           /assignments/{id}/leave
+  GET            /volunteers/{id}/report   (PDF download)
+
+NGOs:
+  GET/POST       /ngos/
+  GET/PATCH      /ngos/{id}
+  GET            /ngos/{id}/dashboard
+  POST           /ngos/{id}/approve        [admin]
+  GET            /ngos/{id}/volunteers
+  POST           /ngos/{id}/applications/{volunteer_id}/approve
+  POST           /ngos/{id}/applications/{volunteer_id}/reject
+
+Problems:
+  GET/POST       /problems/
+  GET/PATCH/DEL  /problems/{id}
+  GET            /problems/{id}/status
+  POST           /problems/import-csv
+  POST           /problems/{id}/upvote
+  GET            /problems/nearby?lat=&lng=&radius=
+  POST           /problems/{id}/resolve
+
+Matching:
+  POST           /matching/run             [triggers Celery task]
+  GET            /matching/results/{run_id}
+  GET            /assignments/{id}/explain
+
+Attendance:
+  POST           /attendance/
+  GET            /attendance/problem/{id}
+
+Donations:
+  POST           /donations/
+  GET            /donations/donor/{id}
+  POST           /donations/{id}/autopay
+  DEL            /donations/{id}/autopay
+
+Disbursements:
+  POST           /disbursements/
+  GET            /disbursements/
+  POST           /disbursements/{id}/approve   [admin]
+
+Notifications:
+  GET            /notifications/
+  POST           /notifications/{id}/read
+  WebSocket      /ws/notifications/{user_id}
+
+Admin:
+  GET            /admin/stats
+  GET            /admin/escalations
+  POST           /admin/flag/{entity_type}/{entity_id}
+  POST           /admin/suspend/{user_id}
+  GET            /admin/audit-log
+  GET            /admin/trends
+
+Leaderboard:
+  GET            /leaderboard/volunteers
+  GET            /leaderboard/ngos
+
+All endpoints:
+  Pydantic v2 request/response schemas
+  Role-based permission decorator (@require_role([...]))
+  Cursor-based pagination on all list endpoints
+  Consistent error: {error, code, detail}
+
+═══════════════════════════════════════════
+14. SEED DATA
+═══════════════════════════════════════════
+
+Create a seed script: backend/scripts/seed.py
+Run with: python -m scripts.seed
+Also expose as: POST /admin/seed [super_admin only, dev env only]
+
+The seed script must populate BOTH Neo4j (domain nodes) AND
+PostgreSQL (users/auth records) and link them via neo4j_node_id.
+
+SEED: SKILLS (write to Neo4j as :Skill nodes)
+  Healthcare: First Aid, Patient Care, Nursing, Mental Health Support
+  Education: Teaching, Tutoring, Curriculum Design, Special Education
+  Technical: Civil Engineering, Plumbing, Electrical Work, Construction
+  Digital: Web Development, Data Entry, Social Media, Graphic Design
+  Logistics: Driving, Supply Chain, Warehouse Management
+  Social: Community Outreach, Counselling, Legal Aid, Translation
+  Environment: Reforestation, Waste Management, Water Sanitation
+
+SEED: LOCATIONS (write to Neo4j as :Location nodes)
+  New Delhi — lat:28.6139, lng:77.2090
+  Mumbai — lat:19.0760, lng:72.8777
+  Bangalore — lat:12.9716, lng:77.5946
+  Kolkata — lat:22.5726, lng:88.3639
+  Chennai — lat:13.0827, lng:80.2707
+  Hyderabad — lat:17.3850, lng:78.4867
+  Pune — lat:18.5204, lng:73.8567
+  Jaipur — lat:26.9124, lng:75.7873
+
+SEED: NGOs (3 NGOs, write to Neo4j + PostgreSQL)
+
+NGO 1 — Sewa Foundation
+  email: admin@sewa.org | password: Sewa@1234
+  region: New Delhi | status: approved | rating: 4.5
+  Neo4j node + PostgreSQL user (role: ngo)
+  Problems: 3 (see below)
+  Volunteers: 2 affiliated
+
+NGO 2 — Pragati Education Trust
+  email: admin@pragati.org | password: Pragati@1234
+  region: Mumbai | status: approved | rating: 4.2
+  Problems: 2 (see below)
+  Volunteers: 1 affiliated
+
+NGO 3 — HariyaLi Environment Group
+  email: admin@hariyali.org | password: Hariyali@1234
+  region: Bangalore | status: pending
+  Problems: 0 (pending approval)
+
+SEED: PROBLEMS (write to Neo4j as :Problem nodes, run through pipeline stages 1 + 4 only — skip Ollama for seed data)
+
+P1 — Flood Relief in Yamuna Nagar (owned by Sewa Foundation)
+  category: Infrastructure | urgency: critical
+  lat: 28.6680, lng: 77.2950 (North Delhi)
+  skills_needed: [First Aid, Civil Engineering, Logistics]
+  slots_open: 5 | estimated_days: 14
+  priority_score: 18.0 | status: verified
+  description: "Severe flooding in Yamuna Nagar has displaced 200 families.
+  Immediate need for civil repair, first aid, and supply distribution."
+
+P2 — Night School for Labour Children (Sewa Foundation)
+  category: Education | urgency: high
+  lat: 28.6289, lng: 77.2065
+  skills_needed: [Teaching, Tutoring]
+  slots_open: 3 | status: verified | priority_score: 12.0
+
+P3 — Mobile Health Camp (Sewa Foundation)
+  category: Health | urgency: high
+  lat: 28.5500, lng: 77.2700
+  skills_needed: [First Aid, Nursing, Mental Health Support]
+  slots_open: 4 | status: matched | priority_score: 11.0
+
+P4 — Dharavi Digital Literacy (Pragati Education Trust)
+  category: Education | urgency: medium
+  lat: 19.0453, lng: 72.8544
+  skills_needed: [Web Development, Data Entry, Teaching]
+  slots_open: 2 | status: verified | priority_score: 8.0
+
+P5 — Slum Sanitation Drive (Pragati Education Trust)
+  category: Environment | urgency: high
+  lat: 19.0596, lng: 72.8295
+  skills_needed: [Water Sanitation, Community Outreach]
+  slots_open: 6 | status: escalated | priority_score: 15.0
+
+SEED: VOLUNTEERS (write to Neo4j + PostgreSQL)
+
+V1 — Rahul Mehta (affiliated: Sewa Foundation)
+  email: rahul@seed.com | password: Rahul@1234
+  lat: 28.6500, lng: 77.2300 | radius_km: 15
+  skills: [First Aid (verified), Civil Engineering (verified), Driving]
+  reliability_score: 0.85 | tasks_completed: 7
+
+V2 — Priya Sharma (affiliated: Sewa Foundation)
+  email: priya@seed.com | password: Priya@1234
+  lat: 28.6100, lng: 77.2100 | radius_km: 10
+  skills: [Teaching (verified), Tutoring (verified), Mental Health Support]
+  reliability_score: 0.90 | tasks_completed: 12
+
+V3 — Arjun Nair (affiliated: Pragati Education Trust)
+  email: arjun@seed.com | password: Arjun@1234
+  lat: 19.0600, lng: 72.8400 | radius_km: 8
+  skills: [Web Development (verified), Data Entry]
+  reliability_score: 0.75 | tasks_completed: 3
+
+V4 — Kavya Reddy (INDEPENDENT — no NGO affiliation)
+  email: kavya@seed.com | password: Kavya@1234
+  lat: 28.6300, lng: 77.2200 | radius_km: 20
+  skills: [First Aid (verified), Community Outreach (unverified)]
+  reliability_score: 0.60 | tasks_completed: 1
+  affiliated_ngo: null
+  Note: This volunteer demonstrates the independent route.
+  She has applied to P1 (Flood Relief). Application is pending.
+
+SEED: DONORS (PostgreSQL + Neo4j)
+
+D1 — Ananya Kapoor
+  email: ananya@seed.com | password: Ananya@1234
+  Donation: ₹5000 to P1 (Flood Relief), status: held
+  Donation: ₹2000 to Sewa Foundation NGO, status: held
+
+SEED: SUPER ADMIN
+  email: admin@voldoner.com | password: Admin@1234!
+
+SEED: ASSIGNMENTS (write [:ASSIGNED_TO] edges in Neo4j)
+  Rahul (V1) → P1 (Flood Relief) — status: active, score: 0.88
+  Priya (V2) → P2 (Night School) — status: active, score: 0.91
+  Arjun (V3) → P4 (Digital Literacy) — status: pending_acceptance, score: 0.72
+  Kavya (V4) → P1 (self-applied) — status: pending_ngo_approval
+
+After seeding, print a summary table:
+  Neo4j nodes created: X
+  Neo4j relationships created: X
+  PostgreSQL users created: X
+  PostgreSQL donations created: X
+  Seed complete ✓
+
+═══════════════════════════════════════════
+15. NON-FUNCTIONAL REQUIREMENTS
+═══════════════════════════════════════════
+
+- All API endpoints: Pydantic v2 request/response validation
+- Async SQLAlchemy + async neo4j-driver throughout
+- All env vars via .env (never hardcode credentials)
+- docker compose up starts the full system
+- Frontend: fully responsive, mobile-first
+- Role-based access enforced at route level AND UI level
+- Soft deletes on all Neo4j nodes (set deleted_at property)
+- Audit log on all admin actions
+- Neo4j queries: always use parameterised Cypher (no string concat)
+- Independent volunteer route tested end-to-end in seed data
+
+═══════════════════════════════════════════
+START WITH:
+  1. Show the full project folder structure
+  2. Docker Compose file with all 9 services
+  3. Neo4j connection + constraint setup
+  4. PostgreSQL models (SQLAlchemy) + Alembic migration
+  5. Auth system (JWT, 9 roles)
+  6. Seed script (seed.py)
+
+Do not skip the seed script — it is required for testing.
+═══════════════════════════════════════════
